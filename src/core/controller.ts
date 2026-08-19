@@ -37,6 +37,10 @@ export class Controller extends EventEmitter {
   readonly runtime: RuntimeSettings;
   /** Persystencja zmian na żywo do config.json (podpinana w index.ts). */
   persistRuntime?: (patch: Record<string, unknown>) => void;
+  /** Hook do sprawdzania aktualizacji (podpinana w server.ts). */
+  onUpdateCheck?: () => Promise<string>;
+  /** Hook do nakładania aktualizacji (podpinana w server.ts). */
+  onUpdateApply?: () => Promise<string>;
   private readonly titles: TitleFetcher;
   private readonly pendingLock = new Mutex();
   private pendingTimer: NodeJS.Timeout | null = null;

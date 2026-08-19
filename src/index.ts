@@ -69,6 +69,8 @@ consoleUI; // zachowanie referencji (słuchacze sesji)
 
 if (!noWeb) {
   server = new AppServer(cfg, session);
+  session.ctl.onUpdateCheck = async () => { await server!.checkForUpdate(); return 'Sprawdzam aktualizacje...'; };
+  session.ctl.onUpdateApply = () => server!.applyUpdate();
   void server.start();
 }
 

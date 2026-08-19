@@ -1,9 +1,11 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { spawn } from 'node:child_process';
 import type { CfgConfig } from './core/config.js';
 import type { Session, OutputMessage } from './core/session.js';
 import type { RuntimeSettings } from './core/controller.js';
 import { LIVE_FIELDS } from './core/config.js';
 import type { Song } from './se/types.js';
+import { VERSION, REPO } from './version.js';
 
 function send(res: ServerResponse, code: number, body: string, type = 'text/plain; charset=utf-8'): void {
   res.writeHead(code, { 'Content-Type': type });
@@ -42,11 +44,17 @@ export class AppServer {
     this.session.ctl.on('panel-changed', () => this.broadcastEvent('panel-changed'));
   }
 
+  private updateAvailable: { version: string } | null = null;
+  private updateChecking = false;
+
   start(): Promise<void> {
     return new Promise((resolve) => {
       this.server.listen(this.cfg.config.port, () => {
         this.session.announce(`Web GUI: http://localhost:${this.cfg.config.port}${this.cfg.config.password ? ' (wymaga hasła)' : ''}`);
+        this.session.announce(`srBOT v${VERSION}`);
         resolve();
+        setTimeout(() => this.checkForUpdate(), 30_000);
+        setInterval(() => this.checkForUpdate(), 4 * 60 * 60 * 1000);
       });
     });
   }
@@ -308,6 +316,18 @@ export class AppServer {
           text = 'Bot restartowany.';
           break;
         }
+        case 'check-update': {
+          this.updateChecking = false;
+          await this.checkForUpdate();
+          text = this.updateAvailable
+            ? `Dostępna aktualizacja: v${this.updateAvailable.version} (aktualna: v${VERSION}).`
+            : `Masz już najnowszą wersję (v${VERSION}).`;
+          break;
+        }
+        case 'apply-update': {
+          text = await this.applyUpdate();
+          break;
+        }
         default:
           send(res, 404, 'Nie znaleziono.');
           return;
@@ -327,6 +347,7 @@ export class AppServer {
     return {
       channelId: cfg.channelId,
       connected: this.session.ctl.connected,
+      version: VERSION,
       backupEnabled: b.enabled,
       backupShuffle: ps.shuffle,
       backupPollIntervalMs: this.session.ctl.runtime.backupPollIntervalMs,
@@ -342,6 +363,7 @@ export class AppServer {
       port: cfg.port,
       theme: cfg.theme,
       passwordSet: Boolean(cfg.password),
+      updateAvailable: this.updateAvailable,
       playlist: {
         total: ps.total,
         unique: ps.unique,
@@ -377,6 +399,109 @@ export class AppServer {
   private broadcastEvent(name: string): void {
     const payload = `event: ${name}\ndata: {}\n\n`;
     for (const client of this.clients) client.write(payload);
+  }
+
+  private broadcastData(name: string, data: unknown): void {
+    const payload = `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const client of this.clients) client.write(payload);
+  }
+
+  async checkForUpdate(): Promise<void> {
+    if (this.updateChecking) return;
+    this.updateChecking = true;
+    try {
+      const url = `https://raw.githubusercontent.com/${REPO}/master/src/version.ts`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) return;
+      const text = await res.text();
+      const m = text.match(/VERSION\s*=\s*'([^']+)'/);
+      if (!m) return;
+      const remote = m[1];
+      if (remote !== VERSION) {
+        this.updateAvailable = { version: remote };
+        this.broadcastData('update-available', { version: remote });
+        this.session.announce(`Dostępna aktualizacja: v${remote} (aktualna: v${VERSION}). Wpisz "update" lub kliknij "aktualizuj" w GUI.`, 'result');
+      } else {
+        this.updateAvailable = null;
+      }
+    } catch {
+      // ignore network errors silently
+    } finally {
+      this.updateChecking = false;
+    }
+  }
+
+  async applyUpdate(): Promise<string> {
+    this.session.announce('Aktualizacja: pobieram...', 'result');
+    const tmpDir = String.raw`%TEMP%\srbot-live-update`;
+    const zipFile = String.raw`%TEMP%\srbot-live-update.zip`;
+    const userBak = String.raw`%TEMP%\srbot-live-user`;
+    try {
+      // 1. Download zip
+      const zipUrl = `https://github.com/${REPO}/archive/refs/heads/master.zip`;
+      const dlRes = await fetch(zipUrl, { signal: AbortSignal.timeout(60_000) });
+      if (!dlRes.ok) throw new Error(`HTTP ${dlRes.status}`);
+      const buf = Buffer.from(await dlRes.arrayBuffer());
+      const { writeFileSync, mkdirSync, rmSync, cpSync, readFileSync, chmodSync } = await import('node:fs');
+      const { join } = await import('node:path');
+      writeFileSync(zipFile, buf);
+
+      // 2. Extract via PowerShell
+      await new Promise<void>((resolve, reject) => {
+        const ps = spawn('powershell', ['-NoProfile', '-Command',
+          `Expand-Archive -Path '${zipFile}' -DestinationPath '${tmpDir}' -Force`], { stdio: 'ignore' });
+        ps.on('close', (code) => code === 0 ? resolve() : reject(new Error('Extract failed')));
+      });
+
+      // Find extracted folder
+      const { readdirSync } = await import('node:fs');
+      const entries = readdirSync(tmpDir);
+      const srcFolder = entries.find((e: string) => e.startsWith('srBOT-'));
+      if (!srcFolder) throw new Error('Folder src not found in zip');
+      const extracted = join(tmpDir, srcFolder);
+
+      // 3. Backup user files
+      mkdirSync(userBak, { recursive: true });
+      const userFiles = ['.env', 'config.json', 'playlist.txt', 'playlist.state.json'];
+      for (const f of userFiles) {
+        try { cpSync(join(process.cwd(), f), join(userBak, f)); } catch {}
+      }
+      try { cpSync(join(process.cwd(), 'history'), join(userBak, 'history'), { recursive: true }); } catch {}
+
+      // 4. Overwrite source files
+      const root = process.cwd();
+      rmSync(join(root, 'src'), { recursive: true, force: true });
+      cpSync(join(extracted, 'src'), join(root, 'src'), { recursive: true });
+      const overwriteFiles = ['package.json', 'package-lock.json', 'tsconfig.json', '.env.example', '.gitignore', 'README.md', 'srBOT-GUI.cmd', 'install.cmd', 'update.cmd'];
+      for (const f of overwriteFiles) {
+        try { cpSync(join(extracted, f), join(root, f)); } catch {}
+      }
+
+      // 5. Restore user files
+      for (const f of userFiles) {
+        try { cpSync(join(userBak, f), join(root, f)); } catch {}
+      }
+      try { cpSync(join(userBak, 'history'), join(root, 'history'), { recursive: true }); } catch {}
+
+      // 6. npm install
+      this.session.announce('Aktualizacja: npm install...', 'result');
+      await new Promise<void>((resolve, reject) => {
+        const npm = spawn('npm', ['install'], { cwd: root, stdio: 'ignore', shell: true });
+        npm.on('close', (code) => code === 0 ? resolve() : reject(new Error('npm install failed')));
+      });
+
+      // 7. Cleanup
+      try { rmSync(zipFile, { force: true }); } catch {}
+      try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+      try { rmSync(userBak, { recursive: true, force: true }); } catch {}
+
+      // 8. Restart
+      this.session.announce('Aktualizacja zakończona. Restartuję...', 'result');
+      setTimeout(() => this.session.restart(), 1000);
+      return 'Aktualizacja zakończona. Bot restartuje się...';
+    } catch (err) {
+      return `Błąd aktualizacji: ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 
   private readJson<T>(req: IncomingMessage): Promise<T | undefined> {
@@ -500,6 +625,11 @@ input[type=text],input[type=password],input[type=number],select { width:100%; ba
   max-width:90vw; box-shadow:0 4px 20px rgba(0,0,0,.4); }
 #confirmBar.show { display:flex; }
 #confirmBar .ct { color:var(--confirm); font-weight:600; }
+.update-banner { background:var(--confirm); color:#000; padding:6px 14px; font-size:13px;
+  display:none; align-items:center; gap:8px; flex-wrap:wrap; }
+.update-banner button { background:#000; color:var(--confirm); border-color:var(--confirm); font-weight:600; }
+.update-banner button:hover { color:#fff; }
+.update-banner.show { display:flex; }
 ::-webkit-scrollbar { width:10px; } ::-webkit-scrollbar-thumb { background:var(--border); border-radius:5px; }
 </style>
 </head>
@@ -533,6 +663,11 @@ input[type=text],input[type=password],input[type=number],select { width:100%; ba
     </details>
   </div>
 </header>
+<div id="updateBanner" class="update-banner">
+  <span id="updateText">Nowa wersja dostępna!</span>
+  <button onclick="applyUpdate()" data-t="updateNow">aktualizuj</button>
+  <button onclick="dismissUpdate()" data-t="dismiss">pomiń</button>
+</div>
 
 <div class="wrap">
   <section class="card now" id="nowCard">
@@ -666,7 +801,9 @@ var I18N = {
     ph_now:'np. skip, volume 70, next', ph_queue:'np. next, export, remove',
     ph_pending:'np. count, accept', ph_backup:'np. list, next, status, on/off',
     addLabel:'dodaj:', addPh:'np. https://youtube.com/watch?v=...', cmdLabel:'komenda:',
-    lbl_devMode:'opcje deweloperskie (zaawansowane)'
+    lbl_devMode:'opcje deweloperskie (zaawansowane)',
+    updateAvailable:'Nowa wersja dostępna: ', updateNow:'aktualizuj', dismiss:'pomiń',
+    updating:'aktualizacja w toku…', updateDone:'aktualizacja zakończona', version:'wersja'
   },
   en: {
     refresh:'refresh', settings:'Settings', config:'Configuration', loading:'loading…',
@@ -694,7 +831,9 @@ var I18N = {
     ph_now:'e.g. skip, volume 70, next', ph_queue:'e.g. next, export, remove',
     ph_pending:'e.g. count, accept', ph_backup:'e.g. list, next, status, on/off',
     addLabel:'add:', addPh:'e.g. https://youtube.com/watch?v=...', cmdLabel:'command:',
-    lbl_devMode:'developer options (advanced)'
+    lbl_devMode:'developer options (advanced)',
+    updateAvailable:'New version available: ', updateNow:'update', dismiss:'dismiss',
+    updating:'updating…', updateDone:'update complete', version:'version'
   }
 };
 function t(k) { return (I18N[lang] && I18N[lang][k]) || (I18N.pl && I18N.pl[k]) || k; }
@@ -888,6 +1027,15 @@ function closeListPreview() {
   activeListPreview = null;
 }
 
+function applyUpdate() {
+  document.getElementById('updateBanner').classList.remove('show');
+  append({kind:'result', text:'Aktualizacja: pobieram...', at:new Date()});
+  admin('apply-update');
+}
+function dismissUpdate() {
+  document.getElementById('updateBanner').classList.remove('show');
+}
+
 function admin(act, videoId, value) {
   var data = {};
   if (videoId) data.videoId = videoId;
@@ -1078,6 +1226,13 @@ function toggleSettings() {
 var es = new EventSource('/events');
 es.addEventListener('output', function(e){ try { append(JSON.parse(e.data)); } catch (err) {} });
 es.addEventListener('panel-changed', function(){ getPanel(); });
+es.addEventListener('update-available', function(e){
+  try {
+    var d = JSON.parse(e.data);
+    document.getElementById('updateText').textContent = t('updateAvailable') + (d.version || '?');
+    document.getElementById('updateBanner').classList.add('show');
+  } catch (err) {}
+});
 es.onerror = function() {};
 
 function refreshStatus() {
@@ -1100,6 +1255,10 @@ function refreshStatus() {
     document.getElementById('ch-dupes').textContent = s.playlist ? s.playlist.dupes : '-';
     document.getElementById('ch-pending').textContent = s.pendingCount === undefined ? '-' : s.pendingCount;
     statusVal('ch-history', s.historyEnabled !== false, s.historyEnabled === false ? '' : (s.historyTodayCount ?? 0));
+    if (s.updateAvailable) {
+      document.getElementById('updateText').textContent = t('updateAvailable') + s.updateAvailable.version;
+      document.getElementById('updateBanner').classList.add('show');
+    }
     if (document.documentElement.dataset.theme !== s.theme) document.documentElement.dataset.theme = s.theme;
   }).catch(function(e){ logError('status: ' + e.message); });
 }

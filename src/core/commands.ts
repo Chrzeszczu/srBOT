@@ -107,6 +107,7 @@ export function buildRegistry(): Map<string, CommandDef> {
           '  backup load <ścieżka> - wczytaj inny plik jako playlistę backupu',
           '  backup | b <...>      - zarządzanie playlistą (patrz niżej)',
           '  restart | rs          - restart bota (odśwież sesję)',
+          '  update                - pobierz i zainstaluj aktualizację',
           '  exit | quit           - wyjście',
           '',
           'Skróty: q=queue, p=pending, ac=accept, dc=decline, aa=autoaccept, n=next, h=recent,',
@@ -632,6 +633,17 @@ export function buildRegistry(): Map<string, CommandDef> {
           default:
             return { text: 'backup: nieznana podkomenda. Wpisz "help".' };
         }
+      },
+    },
+    {
+      name: 'update',
+      aliases: [],
+      description: 'Sprawdź i zainstaluj aktualizację (wymaga trybu GUI)',
+      run: async (ctl) => {
+        if (ctl.onUpdateApply) {
+          return { text: await ctl.onUpdateApply() };
+        }
+        return { text: 'Aktualizacja niedostępna — uruchom bota w trybie GUI (bez --no-web).' };
       },
     },
     {
